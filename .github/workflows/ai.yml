@@ -66,7 +66,7 @@ jobs:
         env:
           GH_TELEGRAM_TOKEN: ${{ secrets.GH_TELEGRAM_TOKEN }}
           TICKTICK_TOKEN: ${{ secrets.TICKTICK_TOKEN }}
-          TICKTICK_COOKIE: ${{ secrets.TICKTICK_TOKEN }}
+          TICKTICK_COOKIE: ${{ secrets.TICKTICK_COOKIE }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           GH_API_TOKEN: ${{ github.token }}
           MODEL: ${{ vars.OPENCODE_MODEL }}
