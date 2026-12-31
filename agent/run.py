@@ -14,6 +14,24 @@ CHAT = os.environ.get("CHAT") or str(PAY.get("chat_id") or "")
 MID = os.environ.get("MID") or str(PAY.get("mid") or "")
 REQ = os.environ.get("REQ") or str(PAY.get("req") or "")      # id of the user's request message (everything replies to it)
 MODEL, MSG, CTX = os.environ.get("MODEL", ""), os.environ.get("MSG") or str(PAY.get("text") or ""), os.environ.get("CTX", "")
+DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL") or "opencode/deepseek-v4.1-flash-free"
+# Free models ranked best-first; used when the default/preferred model is unavailable.
+FREE_PRIORITY = [
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/big-pickle",
+    "opencode/crux-alpha-free",
+    "opencode/hy4-flash-free",
+    "opencode/mimo-v2.6-flash-free",
+    "opencode/nemotron-3.5-super-vl-free",
+    "opencode/muse-ember-1.1-free",
+    "opencode/flint-v1.1-free",
+    "opencode/iceman-free",
+    "opencode/nemotron-3.5-lightning-free",
+    "opencode-go/beam-contributor",
+    "opencode-go/iceman-contributor-free",
+]
+MODEL_FILE = WS / "memory" / "model.json"
+MODEL_SRC, MODEL_FALLBACK, MODELS = "", False, []
 QUIET = os.environ.get("QUIET") == "1"   # public repo: do not echo the conversation into the Actions log
 GH_REPO, GH_TOKEN_API = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_API_TOKEN", "")
 GH_API = os.environ.get("GH_API_BASE", "https://api.github.com")
@@ -576,10 +594,155 @@ def ship_loop():
     while not S["done"]:
         ship(); time.sleep(3)
 
+def cmd_reply(text):
+    text = text[:4000]
+    if MID:
+        r = tg("editMessageText", chat_id=CHAT, message_id=MID, text=text)
+        if r.get("ok"): return
+    tg("sendMessage", chat_id=CHAT, text=text)
+
+def list_opencode_models(refresh=False):
+    global MODELS
+    if MODELS and not refresh: return MODELS
+    out = ""
+    try:
+        r = subprocess.run(["opencode", "models", "--verbose"], capture_output=True, text=True, timeout=90)
+        out = r.stdout or ""
+    except Exception:
+        out = ""
+    models = []
+    for m in re.finditer(r"^(\S+/\S+)\n(\{.*?\n\})", out, re.S | re.M):
+        mid = m.group(1)
+        try: d = json.loads(m.group(2))
+        except Exception: continue
+        cost = d.get("cost") or {}
+        cap = d.get("capabilities") or {}
+        models.append({"id": mid, "name": d.get("name") or mid.split("/", 1)[-1],
+                       "free": cost.get("input", 1) == 0 and cost.get("output", 1) == 0,
+                       "active": d.get("status", "active") == "active",
+                       "tools": bool(cap.get("toolcall", True)),
+                       "context": (d.get("limit") or {}).get("context") or 0})
+    if not models:
+        try:
+            r = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=60)
+            for ln in (r.stdout or "").splitlines():
+                mid = ln.strip()
+                if "/" in mid and not mid.startswith(" "):
+                    models.append({"id": mid, "name": mid.split("/", 1)[-1], "free": mid.endswith("-free"),
+                                   "active": True, "tools": True, "context": 0})
+        except Exception:
+            pass
+    MODELS = models
+    return models
+
+def free_models(models):
+    out = [m for m in models if m["free"] and m["active"] and m["tools"]]
+    order = {mid: i for i, mid in enumerate(FREE_PRIORITY)}
+    out.sort(key=lambda m: (order.get(m["id"], len(order)), -m.get("context", 0), m["id"]))
+    return out
+
+def best_free(models, exclude=""):
+    for m in free_models(models):
+        if m["id"] != exclude: return m["id"]
+    return ""
+
+def saved_model():
+    try:
+        d = json.loads(MODEL_FILE.read_text())
+        mid = d.get("model") if isinstance(d, dict) else d
+        if isinstance(mid, str) and "/" in mid: return mid
+    except Exception:
+        pass
+    return ""
+
+def save_model(mid):
+    MODEL_FILE.parent.mkdir(parents=True, exist_ok=True)
+    MODEL_FILE.write_text(json.dumps({"model": mid}, ensure_ascii=False) + "\n")
+
+def desired_model():
+    s = saved_model()
+    if s: return s, "saved"
+    if MODEL: return MODEL, "env"
+    return DEFAULT_MODEL, "default"
+
+def resolve_model(models=None, exclude=""):
+    models = list_opencode_models() if models is None else models
+    want, src = desired_model()
+    ids = {m["id"] for m in models}
+    if want and want != exclude and (not ids or want in ids):
+        return want, src, False
+    alt = best_free(models, exclude=exclude or (want if want in ids else ""))
+    if alt:
+        return alt, src, True
+    return want, src, False
+
+def cmd_status():
+    models = list_opencode_models()
+    want, src = desired_model()
+    cur, src, fb = resolve_model(models)
+    src_txt = {"saved": "انتخاب ذخیره‌شده‌ی شما (/choice)", "env": "متغیر مخزن MODEL", "default": "پیش‌فرض"}.get(src, src)
+    lines = [f"🤖 مدل فعلی: {cur}", f"منبع: {src_txt}", f"پیش‌فرض: {DEFAULT_MODEL}"]
+    if fb:
+        lines.append(f"⚠️ مدل درخواستی {want} در دسترس نیست؛ بهترین رایگان جایگزین انتخاب شد.")
+    elif not models:
+        lines.append("❔ فهرست مدل‌ها دریافت نشد؛ در دسترس بودن بررسی نشد.")
+    else:
+        lines.append("وضعیت: ✅ در دسترس و رایگان")
+    cmd_reply("\n".join(lines))
+
+def cmd_choice(arg):
+    models = list_opencode_models()
+    free = free_models(models)
+    cur, _, _ = resolve_model(models)
+    arg = arg.strip()
+    if arg.lower() in ("default", "reset"):
+        MODEL_FILE.unlink(missing_ok=True)
+        cmd_reply(f"↩️ به مدل پیش‌فرض برگشت: {DEFAULT_MODEL}")
+        return
+    if arg:
+        pick = ""
+        if arg.isdigit():
+            i = int(arg)
+            if 1 <= i <= len(free): pick = free[i - 1]["id"]
+        elif any(m["id"] == arg for m in free):
+            pick = arg
+        elif any(m["name"].lower() == arg.lower() for m in free):
+            pick = next(m["id"] for m in free if m["name"].lower() == arg.lower())
+        if not pick:
+            cmd_reply("❌ مدل انتخابی در فهرست رایگان‌های opencode پیدا نشد. بدون آرگومان /choice را بزنید تا شماره‌ها را ببینید." )
+            return
+        save_model(pick)
+        cmd_reply(f"✅ مدل روی {pick} تنظیم شد. از درخواست بعدی همین مدل استفاده می‌شود.")
+        return
+    if not free:
+        cmd_reply("❌ فهرست مدل‌های رایگان opencode دریافت نشد. کمی بعد دوباره امتحان کنید.")
+        return
+    lines = ["🎛 مدل‌های رایگان opencode (بهترین اول):"]
+    for i, m in enumerate(free, 1):
+        mark = "✅" if m["id"] == cur else ("⭐" if m["id"] == DEFAULT_MODEL else "▫️")
+        ctx = f" · {m['context'] // 1000}k" if m.get("context") else ""
+        lines.append(f"{i}. {mark} {m['name']} — {m['id']}{ctx}")
+    lines += ["", "انتخاب: /choice <شماره> یا /choice <model-id>", "بازگشت به پیش‌فرض: /choice default"]
+    cmd_reply("\n".join(lines))
+
+MODEL_ERR_RE = re.compile(r"UnknownError|ModelNotFound|ProviderModelNotFound|model[^\n]{0,80}(?:not found|not exist|not supported|unavailable|unknown)|(?:unknown|invalid) model", re.I)
+
+def model_failed(code):
+    blob = "\n".join(RAW[-40:])
+    return (code != 0 or not S["final"]) and bool(MODEL_ERR_RE.search(blob))
+
 def main():
-    global MSG, FREE, HARD, IDLE
+    global MSG, FREE, HARD, IDLE, MODEL, MODEL_SRC, MODEL_FALLBACK, MODELS
     Path("/tmp/run_started").write_text("1")   # lets the workflow know the script started (vs. crashed on load)
     m = MSG.strip()
+    if m:
+        mt = m.split(None, 1)
+        word = mt[0].lower().split("@")[0]
+        arg = mt[1].strip() if len(mt) > 1 else ""
+        if word == "/status":
+            cmd_status(); return 0
+        if word == "/choice":
+            cmd_choice(arg); return 0
     if m.lower().startswith("/free"):
         FREE, MSG, HARD, IDLE = True, m[5:].strip(), 21000, 3600   # up to 5h50m; GitHub's own max is 6h
         if not MSG:
@@ -597,12 +760,23 @@ def main():
     restored = Path("/tmp/ckpt_restored").exists()   # the workflow restored a full checkpoint of the previous machine
     rnote = "The whole state of the previous machine was checkpointed and restored here: workspace files, the opencode session history, tool caches and installed packages. Background processes (emulators, servers, daemons) are NOT running anymore: restart whatever you need. Continue the same session exactly where it stopped; do not redo finished work.\n\n" if restored else ""
     prompt = f"{hint}{rnote}{moved}{ctx}Request from the user (via Telegram):\n{MSG}"
+    MODEL, MODEL_SRC, MODEL_FALLBACK = resolve_model()
     threading.Thread(target=progress_loop, daemon=True).start()
     threading.Thread(target=ship_loop, daemon=True).start()
-    code, attempt = run_agent(prompt, restored), 0
+    code, attempt, err_fb = run_agent(prompt, restored), 0, False
     if S["nobin"]:
         S["done"] = True; tg("sendMessage", chat_id=CHAT, text="❌ opencode نصب نشده."); return 127
     while True:
+        if not err_fb and model_failed(code):
+            alt = best_free(MODELS, exclude=MODEL)
+            if alt and alt != MODEL:
+                err_fb = True
+                RAW.clear(); STEP_TEXT.clear(); S["final"] = ""
+                S["retry_msg"] = f"🔁 مدل {MODEL} در دسترس نبود؛ جابه‌جایی به {alt}…"
+                MODEL, MODEL_FALLBACK = alt, True
+                code = run_agent(prompt, False)
+                S["retry_msg"] = ""
+                continue
         reason = retry_reason(code)
         if not reason: break
         if attempt >= QUICK_RETRIES and HOPS < MAX_HOPS: S["why"] = "handoff"; break
@@ -623,6 +797,7 @@ def main():
     note = {"rl": "⚠️ بعد از چند تلاش مجدد هم محدودیت سرعت مدل (429) برقرار بود. چند دقیقه بعد دوباره بفرستید (اگر تکرار شد، سقف رایگان تمام شده است).", "stalled": "⚠️ مدل بعد از چند تلاش مجدد هم جواب نداد.", "stop": "⛔ به درخواست شما متوقف شد.", "hard": f"⏱ به سقف زمان ({HARD // 60} دقیقه) رسید و متوقف شد.", "idle": f"⏱ {IDLE // 60} دقیقه هیچ فعالیتی نبود (گیر کرده بود) و متوقف شد."}.get(S["why"], "")
     final = S["final"] or "\n\n".join(STEP_TEXT) or ("(پاسخ متنی دریافت نشد)\n" + "\n".join(RAW[-12:]))
     if note: final = note + "\nفایل‌هایی که تا اینجا ساخته شده بود پایین ضمیمه است.\n\n" + final
+    if MODEL_FALLBACK: final = f"ℹ️ این اجرا با مدل جایگزین {MODEL} انجام شد (مدل اصلی در دسترس نبود).\n\n" + final
     plan_send("⛔ متوقف شد" if S["why"] == "stop" else f"🏁 پایان · {mmss(el)}" if code == 0 else "❌ با خطا تمام شد")
     send_md(final)
     ship(final=True)
