@@ -760,7 +760,8 @@ def main():
     restored = Path("/tmp/ckpt_restored").exists()   # the workflow restored a full checkpoint of the previous machine
     rnote = "The whole state of the previous machine was checkpointed and restored here: workspace files, the opencode session history, tool caches and installed packages. Background processes (emulators, servers, daemons) are NOT running anymore: restart whatever you need. Continue the same session exactly where it stopped; do not redo finished work.\n\n" if restored else ""
     prompt = f"{hint}{rnote}{moved}{ctx}Request from the user (via Telegram):\n{MSG}"
-    MODEL, MODEL_SRC, MODEL_FALLBACK = resolve_model()
+    MODEL, MODEL_SRC = desired_model()
+    MODEL_FALLBACK = False
     threading.Thread(target=progress_loop, daemon=True).start()
     threading.Thread(target=ship_loop, daemon=True).start()
     code, attempt, err_fb = run_agent(prompt, restored), 0, False
@@ -768,7 +769,7 @@ def main():
         S["done"] = True; tg("sendMessage", chat_id=CHAT, text="❌ opencode نصب نشده."); return 127
     while True:
         if not err_fb and model_failed(code):
-            alt = best_free(MODELS, exclude=MODEL)
+            alt = best_free(list_opencode_models(refresh=True), exclude=MODEL)
             if alt and alt != MODEL:
                 err_fb = True
                 RAW.clear(); STEP_TEXT.clear(); S["final"] = ""
