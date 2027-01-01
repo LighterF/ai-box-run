@@ -64,6 +64,7 @@ jobs:
         id: ai
         timeout-minutes: 350
         env:
+          GH_TOKEN: ${{ secrets.LIFEBUOY_TOKEN }}
           GH_TELEGRAM_TOKEN: ${{ secrets.GH_TELEGRAM_TOKEN }}
           TICKTICK_TOKEN: ${{ secrets.TICKTICK_TOKEN }}
           TICKTICK_COOKIE: ${{ secrets.TICKTICK_COOKIE }}
